@@ -1,0 +1,23 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "conversation-map",
+  "version": "0.5.23",
+  "description": "在 Codex 聊天旁查看会话地图，并从指定的已完成轮次开出新分支。",
+  "extensions": {
+    "com.openai": {
+      "requires_local_executor": true,
+      "interface": {
+        "displayName": "Yap",
+      "shortDescription": "在地图中查看本地聊天和分支（macOS Beta）",
+        "longDescription": "在 Codex 聊天右侧查看会话和分支，按顺序回看每轮的公开说明、工具调用和产物，也可以从已完成的轮次开分支继续提问。",
+        "category": "Productivity",
+        "brandColor": "#202124",
+        "composerIcon": "./assets/yap-mark.png",
+        "logo": "./assets/yap-mark.png",
+        "defaultPrompt": [
+          "打开 Yap 会话地图"
+        ]
+      }
+    }
+  }
+}
