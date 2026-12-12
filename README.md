@@ -1,54 +1,84 @@
 # Yap
 
-**v0.5.23 · macOS Beta · MIT**
+**v0.5.24 · macOS Beta · Windows Preview · MIT**
 
-Yap 是 Codex 桌面端的会话地图。在聊天右侧回顾问答、工具过程和产物，也可以从已完成的轮次开出新分支。地图跟随 Codex 的主题。
+Yap 把本地 Codex 聊天和它的分支画成一张会话地图。在聊天右侧回看每轮问答、工具过程和产物，或者选中一轮继续分支提问。
 
-## 支持范围
+## 选一个安装包
 
-- 首发面向 macOS 上的本地 Codex 聊天。需要支持自定义插件和聊天页签的 Codex 桌面端，以及终端可用的 `codex`、Python 3.9+（`python3`）和 Git。从指定历史轮次创建分支还需要本地 Codex App Server 0.149.1 或更新版本。
-- Windows 暂未支持。当前版本用 `python3` 启动本地服务，并在 macOS 上调用 `open` 跳回原会话。Windows 的 Python 启动、会话目录和侧栏流程有待验证。
+| 系统 | 下载 | 安装方式 |
+| --- | --- | --- |
+| macOS | [macOS Beta ZIP](https://github.com/13673625414jcy-coder/yap/releases/download/v0.5.24/Yap-v0.5.24-macOS-Beta.zip) | 解压后在终端安装，也可以直接从 GitHub 安装 |
+| Windows 原生模式 | [Windows Preview ZIP](https://github.com/13673625414jcy-coder/yap/releases/download/v0.5.24/Yap-v0.5.24-Windows-Preview.zip) | 完整解压后双击 `Install-Yap.cmd` |
 
-## 安装
+两个包共用会话地图和本地服务源码。Windows 预览版尚未完成桌面端真机验证，建议先在测试聊天里试用。GitHub 自动生成的 **Source code** 使用默认的 macOS 启动配置，Windows 用户请下载上表的专用 ZIP。
 
-### 从 GitHub 安装
+## 安装前准备
 
-在 macOS 的终端运行下面两条命令。
+- 桌面端需要支持自定义插件和聊天页签。请在同一个系统账户中登录桌面端和 [Codex CLI](https://developers.openai.com/codex/cli/)，两者应使用同一份本地会话数据。
+- 安装 Python 3.9 或更新版本。Yap 使用 Python 标准库。按仓库归组产物还需要 [Git](https://git-scm.com/downloads)。
+- 建议使用 Codex CLI 0.171.0 或更高的稳定版。Yap 从指定轮次分支需要本地 App Server 0.149.1+，画布发送、新建和追问还会核对会话写锁支持、工作目录和会话身份。
+
+## macOS 安装
+
+先在终端确认 `python3 --version` 和 `codex --version` 能显示版本。下列两种安装方式选一种即可。
+
+**直接从 GitHub 安装**
 
 ```bash
 codex plugin marketplace add 13673625414jcy-coder/yap
 codex plugin add conversation-map@conversation-map-local
 ```
 
-第二条命令也可以在桌面端完成。打开插件目录，选择「Yap · macOS Beta」来源，再安装「Yap」。[Codex 插件来源说明](https://developers.openai.com/plugins/build/plugins#add-a-marketplace-from-the-cli)
+**从 macOS ZIP 安装**
 
-### 从源码压缩包安装
-
-解压后，在包含 `.agents/` 和 `plugins/` 的目录运行以下命令。请保留这个目录，方便以后更新。
+完整解压到固定目录，在包含 `.agents/` 和 `plugins/` 的目录打开终端。Finder 默认隐藏以点开头的目录，按 ⌘ + Shift + . 可以查看。
 
 ```bash
 codex plugin marketplace add .
 codex plugin add conversation-map@conversation-map-local
 ```
 
-### 打开 Yap
+## Windows 安装
 
-打开一个本地 Codex 聊天，在右侧点「新建页签 → 更多工具 → 插件和 MCP → Yap」。地图会载入当前会话。宿主未提供会话 ID 时，可以粘贴 `codex://threads/<id>` 链接或 ID。安装后找不到 Yap 时，先关闭再打开桌面端。 [聊天页签协议](https://github.com/openai/mcp-extensions/blob/main/docs/spec.md#thread-entrypoint)
+1. 使用 [Windows 原生模式](https://learn.chatgpt.com/docs/windows/windows-app) 和本机磁盘上的项目。预览版暂不覆盖 WSL、远程工作区和网络共享目录。
+2. 在 Windows 的命令提示符中运行 `python.exe --version` 和 `codex --version`。确保能看到版本号。若打开应用商店，请安装 [Python](https://www.python.org/downloads/windows/) 并把 `python.exe` 加入 PATH。Yap 优先查找 `codex.exe`，也支持 npm 全局安装的 `codex.cmd`。
+3. 将 **Windows Preview ZIP** 全部解压到固定目录，例如 `%LOCALAPPDATA%\Yap`。保留 `.agents` 和 `plugins` 的相对位置。
+4. 双击解压目录里的 `Install-Yap.cmd`。它会检查 Python 和 CLI，再通过 Codex 登记本地来源并安装插件。看到 `Codex accepted the install` 后关闭窗口。
 
-页签宽度达到 720 像素时，主会话从左向右读，从同一轮开出的分支在下方各占一行。窄侧栏按轮次从上向下读，有多条路线时可以用「路线」切到相应分支。横排和纵排分别保存拖动位置。
+也可以在解压目录打开命令提示符（cmd），手动执行下面两步。第一步成功后再执行第二步。
+
+```bat
+codex plugin marketplace add .
+codex plugin add conversation-map@conversation-map-local
+```
+
+## 打开 Yap
+
+完全退出并重新打开桌面端。进入本地聊天，在右侧选择「新建页签 → 更多工具 → 插件和 MCP → Yap」。也可以在聊天里输入“打开 Yap 会话地图”。如果桌面端没有提供会话 ID，可以粘贴 `codex://threads/<id>` 链接或 ID。
+
+页签宽度达到 720 像素时，主会话从左向右读，同一轮的分支在下方各占一行。窄侧栏按轮次从上向下读，可用「路线」切换分支。横排和纵排分别保存拖动位置。
+
+首次试用时，可在测试聊天里拖动一张卡片，重开地图检查布局。再从一张已完成的卡片创建分支，发送“只回复收到，不修改文件”。这会创建真实的 Codex 聊天。等回复完成后，点「在 Codex 打开」检查能否切回新会话。
 
 ## 更新
 
-从 GitHub 安装的用户可以手动刷新来源，再更新已安装副本。
+- **从 GitHub 安装的 macOS 用户**可在终端依次执行下面两条命令。普通安装跟随默认分支。用 `--ref` 固定标签的用户需要主动选择新版标签。[Codex 插件来源说明](https://developers.openai.com/plugins/build/plugins#add-a-marketplace-from-the-cli)
 
 ```bash
 codex plugin marketplace upgrade conversation-map-local
 codex plugin add conversation-map@conversation-map-local
 ```
 
-从源码压缩包安装的用户，把新版解压到原来登记的目录路径，再运行上面的第二条命令。更新后重新打开 Yap 页签。如果页签仍使用旧版，重启 Codex 桌面端再打开。
+- **从 ZIP 安装的用户**请保留解压目录。等分支任务结束后关闭地图，从 [Releases](https://github.com/13673625414jcy-coder/yap/releases) 下载对应系统的新版 ZIP，将文件解压到原登记目录，在该目录执行 `codex plugin add conversation-map@conversation-map-local`。本地来源不会自动跟随 GitHub 更新。
 
-维护者发布新版本时，同步修改插件清单、MCP 服务和页面握手中的版本号，把变更推到 GitHub 默认分支，并用对应的 `vX.Y.Z` 标签创建 GitHub Release，记录改动和兼容范围。普通安装跟随仓库默认分支。用 `--ref` 固定在某个版本标签的用户需要主动切换到新标签。
+更新后重启桌面端并重新打开 Yap。使用本地开发版的用户请先核对版本，避免覆盖更新的开发副本。
+
+## 常见问题
+
+- **找不到插件或仍是旧版**。运行 `codex plugin marketplace list` 核对 `conversation-map-local` 的来源，再用 `codex plugin list --json` 查看 `conversation-map` 的安装版本及启用状态。请避免同时登记多个同名来源。
+- **地图能打开，无法读取或发送**。核对 CLI 和桌面端的账户、运行环境及 `CODEX_HOME`。若使用自定义 CLI，可把 `CONVERSATION_MAP_CODEX` 设为其完整可执行路径后重启桌面端。发送状态未确认时先查看原生会话，避免重复发送。
+- **无法跳回会话**。Windows 依赖系统对 `codex://` 的协议关联。打开会话链接可返回对应聊天，若要在地图内定位到具体轮次，请点「详情」。
 
 ## 地图操作
 

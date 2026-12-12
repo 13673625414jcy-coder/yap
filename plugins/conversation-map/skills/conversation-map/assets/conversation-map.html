@@ -40,7 +40,7 @@
       --inspector-height: 188px;
       --reading-size: 14px;
       --serif: "Songti SC", "Noto Serif CJK SC", Georgia, serif;
-      --sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+      --sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
       font-family: var(--sans);
       font-size: 14px;
       background: var(--body);
@@ -2601,8 +2601,12 @@
         for (const record of collected) {
           const { kind, target } = record.artifact;
           const location = metadata.get(target);
+          // 只对盘符路径统一大小写和分隔符。展示、复制仍使用原路径。
+          const path = location?.repository && location.relativePath ? location.relativePath : target;
+          const comparable = kind === "file" && /^[A-Za-z]:[\\/]/.test(target)
+            ? path.replaceAll("\\", "/").toLowerCase() : path;
           const identity = location?.repository && location.relativePath
-            ? [kind, location.repository.key, location.relativePath] : [kind, target];
+            ? [kind, location.repository.key, comparable] : [kind, comparable];
           const key = JSON.stringify(identity);
           if (!entries.has(key)) entries.set(key, []);
           entries.get(key).push(record);
@@ -3505,8 +3509,8 @@
         if (typeof window.openai?.openExternal === "function") {
           try {
             const result = await window.openai.openExternal({ href: url, redirectUrl: false });
-            return result !== false && !result?.isError;
-          } catch { return false; }
+            if (result !== false && !result?.isError) return true;
+          } catch { /* 宿主未接受自定义协议时，继续尝试本机打开。 */ }
         }
         if (host.capabilities.serverTools) {
           const opened = await callTool("conversation_map_open_native", { threadId: id }, 9000).catch(() => null);
@@ -4040,7 +4044,7 @@
         send({
           id: initialization,
           method: "ui/initialize",
-          params: { protocolVersion, appCapabilities: {}, appInfo: { name: "Yap", version: "0.5.23" } }
+          params: { protocolVersion, appCapabilities: {}, appInfo: { name: "Yap", version: "0.5.24" } }
         });
       }
 

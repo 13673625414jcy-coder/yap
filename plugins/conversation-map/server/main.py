@@ -10,12 +10,11 @@ import os
 from pathlib import Path
 from queue import Empty
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
 from threading import Thread
-from time import monotonic, time
+from time import monotonic, sleep, time
 from uuid import UUID, uuid4
 from artifact_groups import group_paths
 
@@ -27,6 +26,7 @@ sys.path.insert(0, str(SKILL_ROOT / "scripts"))
 from render import (
     AppServer, ExportError, PRIVATE_ARTIFACT_PATH, RpcError, TEMPLATE, TOOL_ITEMS, normalize_thread_id, read_thread,
     artifact_path, public_note, read_thread_metadata, read_turn_page, short_title, timestamp, turn_node,
+    resolve_codex, windows_local_path,
 )
 
 
@@ -50,7 +50,7 @@ CANVAS_PREVIEW_LIMIT = 6000
 BRANCH_RECORD_LIMIT = 85000
 WORKER_PACKET_LIMIT = 1000000
 MESSAGE_WORKER_TOOLS = {"conversation_map_fork_and_send", "conversation_map_start", "conversation_map_continue"}
-SERVER_VERSION = "0.5.23"
+SERVER_VERSION = "0.5.24"
 PROTOCOL_VERSIONS = {"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"}
 DEFAULT_PROTOCOL = "2025-11-25"
 # 此公开版本的协议说明已包含 lastTurnId，旧服务可能忽略不认识的字段。
@@ -418,20 +418,6 @@ class NativeArchiveRequired(ExportError):
     pass
 
 
-def resolve_codex(configured):
-    if configured:
-        return os.path.expanduser(configured)
-    if sys.platform == "darwin":
-        bundled = Path("/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex")
-        if os.access(bundled, os.X_OK):
-            return str(bundled)
-    from_path = shutil.which("codex")
-    if from_path:
-        return from_path
-    local_cli = Path.home() / ".local" / "bin" / "codex"
-    return str(local_cli) if os.access(local_cli, os.X_OK) else "codex"
-
-
 def normalize_local_thread(value):
     if not isinstance(value, str):
         raise ExportError("请输入本地 Codex 对话链接或 ID。")
@@ -461,15 +447,35 @@ def mark_forkable(thread, fork_supported):
         turn["canFork"] = fork_supported and turn["status"] == "completed"
 
 
+def workspace_identity(cwd):
+    if not isinstance(cwd, str):
+        return None
+    if os.name == "nt":
+        path = windows_local_path(cwd)
+        if not path or not os.path.isabs(path):
+            return None
+        return os.path.normcase(os.path.normpath(path))
+    return cwd if os.path.isabs(cwd) else None
+
+
 def workspace_directory(thread):
     cwd = thread.get("cwd")
-    if not isinstance(cwd, str) or not os.path.isabs(cwd):
+    if not workspace_identity(cwd):
         raise ExportError("这条对话没有可用于限定范围的本地工作目录。")
+    # 传回 Codex 的请求保留原值，仅比较和保存布局时使用统一写法。
     return cwd
 
 
+def same_workspace(entry, cwd):
+    identity = workspace_identity(cwd)
+    return bool(identity) and workspace_identity(entry.get("cwd")) == identity
+
+
 def workspace_key(cwd):
-    return sha256(os.fsencode(cwd)).hexdigest()[:24]
+    identity = workspace_identity(cwd)
+    if not identity:
+        raise ExportError("无法识别工作区。请使用本机磁盘上的 Codex 项目。")
+    return sha256(os.fsencode(identity)).hexdigest()[:24]
 
 
 def runtime_status(thread):
@@ -489,15 +495,22 @@ def host_thread(params):
 
 
 def open_native_chat(executable, thread_id, current_host_thread):
-    if sys.platform != "darwin" or not current_host_thread:
+    if not current_host_thread or sys.platform not in {"darwin", "win32"}:
         raise ExportError("此面板无法直接打开本机 Codex 会话。")
+    link = f"codex://threads/{thread_id}"
+    if sys.platform == "win32":
+        try:
+            os.startfile(link)
+        except (OSError, NotImplementedError) as error:
+            raise ExportError("Windows 未能打开会话链接，请确认 Codex 已关联 codex:// 协议。") from error
+        return {"threadId": thread_id, "accepted": True}
     # 两个桌面版本可能同时注册 codex://，优先交给自带当前 CLI 的应用。
     bundle = next((parent for parent in Path(executable).resolve().parents
                    if parent.name in {"ChatGPT.app", "Codex.app"} and parent.is_dir()), None)
     command = ["/usr/bin/open"]
     if bundle is not None:
         command.extend(["-a", str(bundle)])
-    command.append(f"codex://threads/{thread_id}")
+    command.append(link)
     try:
         subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=6, check=True)
     except (subprocess.SubprocessError, OSError) as error:
@@ -527,7 +540,7 @@ def load_map(executable, thread_id, with_parents, cursor):
         mark_forkable(thread, fork_supported)
     data = {"title": "Yap", "demo": False, "threads": threads}
     cwd = metadata.get("cwd")
-    if isinstance(cwd, str) and os.path.isabs(cwd):
+    if workspace_identity(cwd):
         data["workspaceKey"] = workspace_key(cwd)
     return data
 
@@ -585,7 +598,7 @@ def list_workspace_threads(executable, thread_id, archived, cursor, *, descendan
         threads = []
         for entry in entries:
             # 旧服务可能忽略请求里的 cwd 过滤，返回界面前始终核对工作目录。
-            if not isinstance(entry, dict) or entry.get("cwd") != cwd or not isinstance(entry.get("id"), str):
+            if not isinstance(entry, dict) or not same_workspace(entry, cwd) or not isinstance(entry.get("id"), str):
                 continue
             entry_id = entry["id"]
             parent_id = entry.get("forkedFromId")
@@ -620,7 +633,7 @@ def list_workspace_threads(executable, thread_id, archived, cursor, *, descendan
                         attached = []
                         attached_listing = False
                     for entry in attached:
-                        if (not isinstance(entry, dict) or entry.get("cwd") != cwd
+                        if (not isinstance(entry, dict) or not same_workspace(entry, cwd)
                                 or entry.get("attachedToThreadId") != parent_id
                                 or not isinstance(entry.get("id"), str) or entry["id"] in seen):
                             continue
@@ -655,10 +668,11 @@ def list_recent_workspaces(executable):
         if not isinstance(thread, dict):
             continue
         cwd, thread_id = thread.get("cwd"), thread.get("id")
-        if not isinstance(cwd, str) or not os.path.isabs(cwd) or not isinstance(thread_id, str) or cwd in workspaces:
+        identity = workspace_identity(cwd)
+        if not identity or not isinstance(thread_id, str) or identity in workspaces:
             continue
-        workspaces[cwd] = {"name": Path(cwd).name or cwd, "path": cwd,
-                           "threadId": thread_id, "workspaceKey": workspace_key(cwd)}
+        workspaces[identity] = {"name": Path(cwd).name or cwd, "path": cwd,
+                                "threadId": thread_id, "workspaceKey": workspace_key(cwd)}
         if len(workspaces) == 30:
             break
     return {"workspaces": list(workspaces.values())}
@@ -679,7 +693,8 @@ TOOL_LABELS = {
 TOOL_STATUSES = {"completed", "failed", "declined", "interrupted", "inProgress", "pending", "cancelled", "canceled"}
 SENSITIVE_COMMAND = re.compile(
     r"(?i)(?:\bprintenv\b|(?:^|[\s;/])env(?:\s|$)|\bauth\s+token\b|\bsecurity\b.{0,50}\bpassword\b|"
-    r"\bget-secret-value\b|(?:^|[\s/])(?:\.env(?:\b|\.)|\.ssh/|\.aws/credentials\b|auth\.json\b))"
+    r"\benv:|(?:^|[\s&|;])set(?:\s|$)|\bget-secret-value\b|"
+    r"""(?:^|[\s/\\"'])(?:\.env(?:\b|\.)|\.ssh[/\\]|\.aws[/\\]credentials\b|auth\.json\b))"""
 )
 SENSITIVE_OUTPUT_LINE = re.compile(
     r"(?i)^.*(?:\b|_)(?:authorization|cookie|password|passwd|secret|token|api[_ -]?key|private[_ -]?key)\b\s*[\"']?\s*[:=].*$",
@@ -1085,7 +1100,8 @@ def verify_local_archive_store(server, host_thread_id, *, approval_events=False)
     try:
         init = server.initialize(approval_events=approval_events)
         home = init.get("codexHome")
-        if not isinstance(home, str) or not os.path.isabs(home) or Path(home).resolve() != package.parents[4]:
+        # Windows 可用不同盘符大小写或扩展路径表示同一目录，写入前核对实际目录。
+        if not workspace_identity(home) or not Path(home).samefile(package.parents[4]):
             raise NativeArchiveRequired("当前 CLI 和桌面插件不在同一个 Codex 数据目录。请使用 Codex 会话列表操作。")
         if not supports_locked_archive(init):
             raise NativeArchiveRequired("当前 CLI 版本的本地归档写锁未确认。请使用 Codex 会话列表操作。")
@@ -1107,7 +1123,7 @@ def indexed_archived_thread(server, thread_id, cwd, archived):
         raise ExportError("Codex 没有返回可确认的归档状态。")
     if not rows:
         return None
-    if len(rows) != 1 or not isinstance(rows[0], dict) or rows[0].get("id") != thread_id or rows[0].get("cwd") != cwd:
+    if len(rows) != 1 or not isinstance(rows[0], dict) or rows[0].get("id") != thread_id or not same_workspace(rows[0], cwd):
         raise ExportError("Codex 没有返回这个工作区中的目标会话。")
     return rows[0]
 
@@ -1134,7 +1150,7 @@ def set_archived(executable, thread_id, workspace_thread_id, archived, host_thre
         else:
             source = read_thread_metadata(live, workspace_thread_id)
             target = source if workspace_thread_id == thread_id else read_thread_metadata(live, thread_id)
-            if workspace_directory(source) != workspace_directory(target):
+            if not same_workspace(target, workspace_directory(source)):
                 raise ExportError("这条对话不在所选工作区内。")
             require_inactive(target)
             change_archive_state(live, thread_id, archived)
@@ -1249,7 +1265,17 @@ def write_preference_file(path, data):
         try:
             json.dump(data, file, separators=(",", ":"))
             file.close()
-            os.replace(temporary, path)
+            # Windows 上另一个页签短暂读取回执时，替换可能遇到共享冲突。
+            retries = iter((0.02, 0.05, 0.1, 0.2))
+            while True:
+                try:
+                    os.replace(temporary, path)
+                    break
+                except PermissionError as error:
+                    delay = next(retries, None)
+                    if os.name != "nt" or getattr(error, "winerror", None) not in (5, 32, 33) or delay is None:
+                        raise
+                    sleep(delay)
         finally:
             temporary.unlink(missing_ok=True)
 
@@ -1384,7 +1410,11 @@ def claim_branch_job(path, record):
             json.dump(record, file, separators=(",", ":"))
             file.close()
             # 同一点击 ID 只能由一个插件实例创建记录，进程重启后也不会重复分叉。
-            os.link(staged, path)
+            if os.name == "nt":
+                # Windows 的 rename 不覆盖已有文件，不要求所在盘支持硬链接。
+                os.rename(staged, path)
+            else:
+                os.link(staged, path)
         except FileExistsError:
             return False
         finally:
@@ -1740,7 +1770,7 @@ def fork_and_send(executable, thread_id, turn_id, prompt, request_id, host_threa
 
         try:
             current = read_thread_metadata(server, child_id)
-            if workspace_directory(current) != cwd or current.get("canAcceptDirectInput") is False:
+            if not same_workspace(current, cwd) or current.get("canAcceptDirectInput") is False:
                 raise ExportError("新分支的工作区或输入权限需要核对。")
         except (ExportError, OSError):
             update_branch_job(path, record, status="draft", delivery="draft",
@@ -1809,7 +1839,7 @@ def continue_conversation(executable, thread_id, prompt, request_id, host_thread
         try:
             # 使用会话原有模型和工作区设置，跨进程写入权由 Codex 协调。
             resumed = server.request("thread/resume", {"threadId": thread_id, "excludeTurns": True}).get("thread")
-            if not isinstance(resumed, dict) or resumed.get("id") != thread_id or workspace_directory(resumed) != cwd:
+            if not isinstance(resumed, dict) or resumed.get("id") != thread_id or not same_workspace(resumed, cwd):
                 raise ExportError("Codex 未确认恢复的是目标会话。")
         except RpcError as error:
             if re.search(r"(?i)writer|write.?lock|another (?:process|runtime)|already owned|currently open|being written", str(error)):
@@ -1871,7 +1901,7 @@ def start_conversation(executable, prompt, request_id, host_thread_id, workspace
             if not isinstance(metadata, dict) or metadata.get("ephemeral") is not False or metadata.get("forkedFromId"):
                 raise ExportError("Codex 未返回独立的本地会话。")
             thread_id = normalize_local_thread(metadata.get("id"))
-            if (thread_id in {host_thread_id, workspace_thread_id} or workspace_directory(metadata) != cwd
+            if (thread_id in {host_thread_id, workspace_thread_id} or not same_workspace(metadata, cwd)
                     or "projectId" in params and metadata.get("projectId") != project_id):
                 raise ExportError("Codex 未核实新会话所在的工作区。")
             update_branch_job(path, record, threadId=thread_id, confirmed=True)
@@ -1904,9 +1934,10 @@ def submit_to_message_worker(executable, name, arguments, host_thread_id):
         worker_script = worker_script.parents[2] / "local" / "server" / "main.py"
     if not worker_script.is_file():
         raise ExportError("地图更新后，旧页签的后台进程已失效。请复制草稿，再重新打开地图。")
-    command = [sys.executable, "-B", str(worker_script), "--codex", executable, "--message-worker"]
+    command = [sys.executable, "-X", "utf8", "-B", str(worker_script), "--codex", executable, "--message-worker"]
     if os.name == "nt":
-        detached = {"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}
+        detached = {"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
+                    "stderr": subprocess.DEVNULL}
     else:
         detached = {"start_new_session": True}
     try:
