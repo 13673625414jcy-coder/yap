@@ -1,7 +1,7 @@
 {
   "name": "conversation-map-local",
   "interface": {
-    "displayName": "Yap · macOS Beta"
+    "displayName": "Yap"
   },
   "plugins": [
     {
