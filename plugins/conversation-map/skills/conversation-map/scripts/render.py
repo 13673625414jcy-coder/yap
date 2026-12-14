@@ -7,13 +7,12 @@ import os
 from pathlib import Path
 from queue import Empty, Queue
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
 from threading import Thread
 from time import monotonic
-from urllib.parse import unquote, urlsplit
+from urllib.parse import urlsplit
 
 
 TEMPLATE = Path(__file__).resolve().parent.parent / "assets" / "conversation-map.html"
@@ -46,27 +45,6 @@ class RpcError(ExportError):
         super().__init__(f"{method} 失败（JSON-RPC {self.code}）：{error.get('message', '未知错误')}")
 
 
-def resolve_codex(configured):
-    if configured:
-        return os.path.expanduser(configured)
-    if os.name == "nt":
-        # 与 Install-Yap.cmd 一致，优先使用 PATH 上的原生程序，其次是 npm 入口。
-        cli = shutil.which("codex.exe") or shutil.which("codex.cmd")
-        if cli:
-            return cli
-        local = Path.home() / ".local" / "bin" / "codex.exe"
-        return str(local) if local.is_file() else "codex.exe"
-    if sys.platform == "darwin":
-        bundled = Path("/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex")
-        if os.access(bundled, os.X_OK):
-            return str(bundled)
-    from_path = shutil.which("codex")
-    if from_path:
-        return from_path
-    local_cli = Path.home() / ".local" / "bin" / "codex"
-    return str(local_cli) if os.access(local_cli, os.X_OK) else "codex"
-
-
 class AppServer:
     def __init__(self, executable, *, live=False):
         self.executable = executable
@@ -75,16 +53,7 @@ class AppServer:
         self.request_id = 0
 
     def __enter__(self):
-        command = [self.executable]
-        if os.name == "nt" and self.executable.lower().endswith(".cmd"):
-            # 直接执行 npm 安装的官方 JS 入口，避免通过 cmd.exe 拼接路径和参数。
-            prefix = Path(self.executable).parent
-            entry = prefix / "node_modules" / "@openai" / "codex" / "bin" / "codex.js"
-            node = str(prefix / "node.exe") if (prefix / "node.exe").is_file() else shutil.which("node.exe")
-            if not node or not entry.is_file():
-                raise ExportError("无法启动 npm 版 Codex。请检查 Node.js 和全局 @openai/codex，或指定 codex.exe。")
-            command = [node, str(entry)]
-        command.append("app-server")
+        command = [self.executable, "app-server"]
         if self.live:
             command.append("proxy")
             socket_path = os.environ.get("CONVERSATION_MAP_APP_SERVER_SOCKET")
@@ -99,11 +68,8 @@ class AppServer:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 encoding="utf-8",
-                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
             )
         except FileNotFoundError as error:
-            if os.name == "nt":
-                raise ExportError("找不到 Windows 版 Codex CLI。请把 codex.exe 或 npm 的 codex.cmd 加入 PATH 后重启桌面端。") from error
             raise ExportError("找不到 Codex CLI。请先安装 CLI，或用 --codex 指定可执行文件。") from error
 
         self.reader = Thread(target=self.read_responses, daemon=True)
@@ -259,22 +225,10 @@ def timestamp(value, *, scale=1):
     return value * scale if type(value) is int and value > 0 else None
 
 
-ARTIFACT_LINK = re.compile(
-    r"\[([^\]\n]{1,160})\]\((<[^<>\n]{1,1024}>|(?:[^()<>\n]|\([^()<>\n]{0,256}\)){1,1024})\)"
-)
+ARTIFACT_LINK = re.compile(r"\[([^\]\n]{1,160})\]\(<?((?:sandbox:)?/[^)\n<>]{1,1024})>?\)")
 ARTIFACT_LINE = re.compile(r"(?::(\d{1,8})(?::\d{1,8})?|#L(\d{1,8}))$")
 ARTIFACT_CREATION = re.compile(r"(?:^|[_./-])(?:create|generate|export|upload|render)(?:$|[_./-])", re.I)
 PRIVATE_ARTIFACT_PATH = re.compile(r"(?:^|[/\\])(?:\.env(?:[./\\]|$)|\.ssh[/\\]|auth\.json$|credentials(?:[/\\]|$))", re.I)
-
-
-def windows_local_path(path):
-    # Codex 可能返回扩展路径 \\?\C:\...，Markdown 链接也可能写成 /C:/...。
-    path = path.replace("/", "\\")
-    path = re.sub(r"^(?:\\\\\?\\|\\)(?=[A-Za-z]:\\)", "", path)
-    # 拒绝 UNC、设备路径、依赖当前盘符的路径和备用数据流。
-    if path.startswith("\\") or (":" in path and not re.fullmatch(r"[A-Za-z]:\\[^:]*", path)):
-        return None
-    return path
 
 
 def artifact_path(path, cwd):
@@ -282,18 +236,13 @@ def artifact_path(path, cwd):
         return None
     if path.startswith("sandbox:/"):
         path = path.removeprefix("sandbox:")
-    if os.name == "nt":
-        path = windows_local_path(path)
-    if not path or path.startswith("//") or PRIVATE_ARTIFACT_PATH.search(path):
+    if path.startswith("//") or PRIVATE_ARTIFACT_PATH.search(path):
         return None
     if not os.path.isabs(path):
-        if os.name == "nt" and isinstance(cwd, str):
-            cwd = windows_local_path(cwd)
         if not isinstance(cwd, str) or not os.path.isabs(cwd) or "://" in path:
             return None
         path = os.path.join(cwd, path)
-    path = os.path.normpath(path)
-    return None if len(path) > 1024 or PRIVATE_ARTIFACT_PATH.search(path) else path
+    return os.path.normpath(path)
 
 
 def turn_artifacts(items, answers, cwd):
@@ -311,11 +260,10 @@ def turn_artifacts(items, answers, cwd):
                 change_type = kind.get("type")
                 operation = "renamed" if moved else (operations.get(change_type) if isinstance(change_type, str) else None)
                 if path and operation:
-                    key = ("file", os.path.normcase(path))
-                    old = artifacts.get(key)
+                    old = artifacts.get(("file", path))
                     if old and old["operation"] == "created" and operation == "modified":
                         operation = "created"
-                    artifacts[key] = {"kind": "file", "target": path, "operation": operation}
+                    artifacts["file", path] = {"kind": "file", "target": path, "operation": operation}
         elif item.get("type") == "mcpToolCall" and item.get("status") == "completed":
             tool = item.get("tool")
             result = item.get("result")
@@ -345,20 +293,13 @@ def turn_artifacts(items, answers, cwd):
     for answer in answers:
         for match in ARTIFACT_LINK.finditer(answer):
             title, location = match.groups()
-            location = location.removeprefix("<").removesuffix(">")
-            file_uri = location.startswith("file:///")
-            if file_uri:
-                location = location.removeprefix("file://")
             suffix = ARTIFACT_LINE.search(location)
             if suffix:
                 location = location[:suffix.start()]
-            # 只接受本机绝对路径，避免把网页地址或共享路径当作工作区文件。
-            # 普通 POSIX 文件名中的 %20 可以是字面文字，保留 macOS 原路径。
-            path = artifact_path(unquote(location) if file_uri or os.name == "nt" else location, None)
+            path = artifact_path(location, cwd)
             if path:
-                record = artifacts.setdefault(("file", os.path.normcase(path)), {
-                    "kind": "file", "target": path, "title": title, "operation": "linked",
-                })
+                record = artifacts.setdefault(("file", path), {"kind": "file", "target": path,
+                                                               "title": title, "operation": "linked"})
                 if suffix:
                     line = int(suffix.group(1) or suffix.group(2))
                     lines = record.setdefault("lines", [])
@@ -367,22 +308,25 @@ def turn_artifacts(items, answers, cwd):
     return list(artifacts.values())
 
 
-def public_item_text(item):
-    text = item.get("text")
-    if not isinstance(text, str):
-        return ""
+def is_public_message(item):
+    """实时预览与已保存回复共用可见性规则。开始事件可能还没有正文。"""
     annotations = item.get("annotations")
     audience = annotations.get("audience") if isinstance(annotations, dict) else None
     if audience is not None and (not isinstance(audience, list) or "user" not in audience):
-        return ""
+        return False
     moderation = item.get("moderation") or {}
     if not isinstance(moderation, dict):
-        return ""
+        return False
     display = moderation.get("display") or {}
     if not isinstance(display, dict):
-        return ""
+        return False
     mode = display.get("mode")
-    return "" if mode in ("hide", "block") or (moderation.get("moderated") and mode != "show") else text
+    return mode not in ("hide", "block") and (not moderation.get("moderated") or mode == "show")
+
+
+def public_item_text(item):
+    text = item.get("text")
+    return text if isinstance(text, str) and is_public_message(item) else ""
 
 
 def public_note(item):
@@ -412,7 +356,7 @@ def turn_activity(items, artifacts, cwd, partial):
                 if isinstance(action, dict) and action.get("type") == "read":
                     path = artifact_path(action.get("path"), command_cwd)
                     if path:
-                        reads.add(os.path.normcase(path))
+                        reads.add(path)
         elif kind == "mcpToolCall" or (kind == "dynamicToolCall" and item.get("pluginId")):
             plugin_calls += 1
         elif kind in TOOL_ITEMS and kind != "fileChange":
@@ -565,7 +509,7 @@ def main():
     parser.add_argument("--thread", action="append", help="本地 Codex 对话 ID 或链接，可重复指定。默认使用 CODEX_THREAD_ID。")
     parser.add_argument("--with-parents", action="store_true", help="沿已记录的分叉关系读取父对话。")
     parser.add_argument("--limit", type=int, default=40, help="每个对话最多显示的最近轮次，默认 40。")
-    parser.add_argument("--codex", default=os.environ.get("CONVERSATION_MAP_CODEX"), help="Codex CLI 的名称或绝对路径。")
+    parser.add_argument("--codex", default="codex", help="Codex CLI 的名称或绝对路径，默认从 PATH 查找。")
     parser.add_argument("--output", type=Path, required=True, help="新建的 HTML 文件路径。")
     args = parser.parse_args()
     if args.limit < 1:
@@ -582,7 +526,7 @@ def main():
     try:
         if os.path.lexists(output):
             raise ExportError("输出文件已存在。请用 --output 指定新的文件名。")
-        with AppServer(resolve_codex(args.codex)) as server:
+        with AppServer(args.codex) as server:
             server.initialize()
             threads = collect_threads(server, thread_ids, args.limit, args.with_parents)
         write_html(output, threads)

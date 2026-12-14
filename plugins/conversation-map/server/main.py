@@ -10,13 +10,15 @@ import os
 from pathlib import Path
 from queue import Empty
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 from threading import Thread
-from time import monotonic, sleep, time
+from time import monotonic, time
 from uuid import UUID, uuid4
 from artifact_groups import group_paths
+from studio import SECTIONS as STUDIO_SECTIONS, studio_records
 
 
 # 安装目录可能是只读的，导入同包脚本时无需写入 Python 缓存。
@@ -25,12 +27,14 @@ SKILL_ROOT = Path(__file__).resolve().parent.parent / "skills" / "conversation-m
 sys.path.insert(0, str(SKILL_ROOT / "scripts"))
 from render import (
     AppServer, ExportError, PRIVATE_ARTIFACT_PATH, RpcError, TEMPLATE, TOOL_ITEMS, normalize_thread_id, read_thread,
-    artifact_path, public_note, read_thread_metadata, read_turn_page, short_title, timestamp, turn_node,
-    resolve_codex, windows_local_path,
+    artifact_path, is_public_message, public_note, read_thread_metadata, read_turn_page, short_title, timestamp, turn_node,
 )
 
 
-RESOURCE_URI = "ui://conversation-map/sidebar.html"
+SERVER_VERSION = "1.0.0"
+# 不同版本使用独立的页面地址，仍可响应老页签使用的固定地址。
+LEGACY_RESOURCE_URI = "ui://conversation-map/sidebar.html"
+RESOURCE_URI = f"ui://conversation-map/{SERVER_VERSION}/sidebar.html"
 MIME_TYPE = "text/html;profile=mcp-app"
 READ_LIMIT = 40
 THREAD_PAGE_SIZE = 30
@@ -41,6 +45,7 @@ TURN_PREVIEW_LIMIT = 9000
 TOOL_DETAIL_CHUNK = 16000
 NOTE_PREVIEW_LIMIT = 1600
 PROMPT_LIMIT = 32000
+MERGE_SOURCE_LIMIT = 32
 BRANCH_IDLE_LIMIT = 600
 BRANCH_LEGACY_STALE_AFTER = 630
 BRANCH_WORKER_LIMIT = 2
@@ -50,7 +55,6 @@ CANVAS_PREVIEW_LIMIT = 6000
 BRANCH_RECORD_LIMIT = 85000
 WORKER_PACKET_LIMIT = 1000000
 MESSAGE_WORKER_TOOLS = {"conversation_map_fork_and_send", "conversation_map_start", "conversation_map_continue"}
-SERVER_VERSION = "0.5.24"
 PROTOCOL_VERSIONS = {"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"}
 DEFAULT_PROTOCOL = "2025-11-25"
 # 此公开版本的协议说明已包含 lastTurnId，旧服务可能忽略不认识的字段。
@@ -98,6 +102,10 @@ TURN_SCHEMA = object_schema({
     "artifactsOmitted": BOOLEAN,
 }, ("id", "title", "question", "answer", "toolCount", "status", "canFork"))
 
+MERGE_SOURCES_SCHEMA = {
+    "type": "array", "minItems": 1, "maxItems": MERGE_SOURCE_LIMIT, "uniqueItems": True,
+    "items": object_schema({"threadId": STRING, "turnId": STRING}, ("threadId", "turnId")),
+}
 THREAD_SCHEMA = object_schema({
     "id": STRING,
     "title": STRING,
@@ -105,6 +113,7 @@ THREAD_SCHEMA = object_schema({
     "olderOmitted": BOOLEAN,
     "olderCursor": STRING,
     "forkAfterTurnId": STRING,
+    "mergeSources": MERGE_SOURCES_SCHEMA,
     "turns": {"type": "array", "items": TURN_SCHEMA},
 }, ("id", "title", "parentId", "olderOmitted", "turns"))
 
@@ -120,6 +129,7 @@ WORKSPACE_THREAD_SCHEMA = object_schema({
     "id": STRING,
     "title": STRING,
     "parentId": NULLABLE_STRING,
+    "mergeSources": MERGE_SOURCES_SCHEMA,
     "createdAt": NULLABLE_TIMESTAMP,
     "updatedAt": NULLABLE_TIMESTAMP,
     "archived": BOOLEAN,
@@ -134,8 +144,12 @@ TOOL_RECORD_SCHEMA = object_schema({
     "startedAtMs": NULLABLE_TIMESTAMP,
     "completedAtMs": NULLABLE_TIMESTAMP,
     "durationMs": NULLABLE_TIMESTAMP,
+    "readPaths": {"type": "array", "items": STRING},
+    "changedPaths": {"type": "array", "items": STRING},
+    "exitCode": {"type": "integer"},
+    "repeatKey": STRING,
     "output": STRING,
-}, ("id", "type", "name", "status", "startedAtMs", "completedAtMs"))
+}, ("id", "type", "name", "status", "startedAtMs", "completedAtMs", "readPaths", "changedPaths"))
 
 ACTIVITY_EVENT_SCHEMA = {"oneOf": [
     object_schema({"kind": {"const": "tool"}, "toolIndex": {"type": "integer", "minimum": 0}},
@@ -150,6 +164,7 @@ RUN_STATE_PROPERTIES = {
     "requestId": STRING, "status": STRING, "threadId": STRING, "turnId": STRING, "message": STRING,
     "createdAt": {"type": "number"}, "updatedAt": {"type": "number"}, "mode": STRING,
     "sourceThreadId": STRING, "sourceTurnId": STRING,
+    "mergeSources": MERGE_SOURCES_SCHEMA,
 }
 
 DETAIL_TURN_SCHEMA = object_schema({
@@ -188,10 +203,24 @@ OPTIONS_SCHEMA = object_schema({
     "prompts": {"type": "string", "maxLength": 408},
 })
 WORKSPACE_LAYOUT_LIMIT = 1500
+WORKSPACE_LAYOUT_FIELDS = ("positions", "collapsed", "anchors")
+STAGE_LIMIT = 200
+STAGE_NAME_LIMIT = 60
+STAGE_SCHEMA = object_schema({
+    "threadId": STRING, "firstId": STRING, "lastId": STRING,
+    "name": {"type": "string", "minLength": 1, "maxLength": STAGE_NAME_LIMIT},
+    "folded": BOOLEAN,
+}, ("threadId", "firstId", "lastId", "name", "folded"))
 WORKSPACE_LAYOUT_SCHEMA = object_schema({
-    key: {"type": "array", "maxItems": WORKSPACE_LAYOUT_LIMIT}
-    for key in ("positions", "collapsed", "anchors")
-}, ("positions", "collapsed", "anchors"))
+    **{key: {"type": "array", "maxItems": WORKSPACE_LAYOUT_LIMIT} for key in WORKSPACE_LAYOUT_FIELDS},
+    "stages": {"type": "array", "maxItems": STAGE_LIMIT, "items": STAGE_SCHEMA},
+}, WORKSPACE_LAYOUT_FIELDS)
+STUDIO_FIELDS = {
+    "revision": {"type": "integer", "minimum": 0},
+    "data": object_schema({
+        key: {"type": "array", "items": {"type": "object"}} for key in STUDIO_SECTIONS
+    }, STUDIO_SECTIONS),
+}
 
 TOOLS = [
     {
@@ -276,9 +305,10 @@ TOOLS = [
     {
         "name": "conversation_map_start",
         "title": "在工作区新建对话并发送",
-        "description": "用户明确从画布发送时，在地图的本地工作区创建独立对话并发送首问。",
+        "description": "用户确认后在当前工作区新建独立对话并发送首问。汇合时仅记录来源关系，首问使用用户预览的消息。",
         "inputSchema": object_schema({
             "workspaceThreadId": STRING, "prompt": STRING, "requestId": STRING,
+            "mergeSources": MERGE_SOURCES_SCHEMA,
         }, ("workspaceThreadId", "prompt", "requestId")),
         "outputSchema": object_schema({
             "threadId": STRING, "title": STRING, "thread": THREAD_SCHEMA,
@@ -389,9 +419,20 @@ TOOLS = [
         "_meta": APP_ONLY,
     },
     {
+        "name": "conversation_map_studio",
+        "title": "Yap 工作台记录",
+        "description": "按当前地图读取本机工作台记录，同时提供 revision 和 data 时保存。不会发送会话消息。",
+        "inputSchema": object_schema({
+            "threadId": STRING, "workspaceKey": STRING, **STUDIO_FIELDS,
+        }, ("threadId", "workspaceKey")),
+        "outputSchema": object_schema(STUDIO_FIELDS, ("revision", "data")),
+        "annotations": WRITE_ANNOTATIONS,
+        "_meta": APP_ONLY,
+    },
+    {
         "name": "conversation_map_preferences",
-        "title": "会话地图尺寸设置",
-        "description": "读取地图的尺寸设置。用户调整尺寸后保存数值，设置可在本机的会话之间复用。",
+        "title": "会话地图设置",
+        "description": "读取和保存地图尺寸、滚轮操作等偏好，以及工作区布局和会话阶段。",
         "inputSchema": object_schema({
             "value": PREFERENCE_SCHEMA, "options": OPTIONS_SCHEMA,
             "workspaceKey": STRING, "workspace": WORKSPACE_LAYOUT_SCHEMA,
@@ -416,6 +457,20 @@ class ProtocolError(Exception):
 
 class NativeArchiveRequired(ExportError):
     pass
+
+
+def resolve_codex(configured):
+    if configured:
+        return os.path.expanduser(configured)
+    if sys.platform == "darwin":
+        bundled = Path("/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex")
+        if os.access(bundled, os.X_OK):
+            return str(bundled)
+    from_path = shutil.which("codex")
+    if from_path:
+        return from_path
+    local_cli = Path.home() / ".local" / "bin" / "codex"
+    return str(local_cli) if os.access(local_cli, os.X_OK) else "codex"
 
 
 def normalize_local_thread(value):
@@ -447,35 +502,15 @@ def mark_forkable(thread, fork_supported):
         turn["canFork"] = fork_supported and turn["status"] == "completed"
 
 
-def workspace_identity(cwd):
-    if not isinstance(cwd, str):
-        return None
-    if os.name == "nt":
-        path = windows_local_path(cwd)
-        if not path or not os.path.isabs(path):
-            return None
-        return os.path.normcase(os.path.normpath(path))
-    return cwd if os.path.isabs(cwd) else None
-
-
 def workspace_directory(thread):
     cwd = thread.get("cwd")
-    if not workspace_identity(cwd):
+    if not isinstance(cwd, str) or not os.path.isabs(cwd):
         raise ExportError("这条对话没有可用于限定范围的本地工作目录。")
-    # 传回 Codex 的请求保留原值，仅比较和保存布局时使用统一写法。
     return cwd
 
 
-def same_workspace(entry, cwd):
-    identity = workspace_identity(cwd)
-    return bool(identity) and workspace_identity(entry.get("cwd")) == identity
-
-
 def workspace_key(cwd):
-    identity = workspace_identity(cwd)
-    if not identity:
-        raise ExportError("无法识别工作区。请使用本机磁盘上的 Codex 项目。")
-    return sha256(os.fsencode(identity)).hexdigest()[:24]
+    return sha256(os.fsencode(cwd)).hexdigest()[:24]
 
 
 def runtime_status(thread):
@@ -495,22 +530,15 @@ def host_thread(params):
 
 
 def open_native_chat(executable, thread_id, current_host_thread):
-    if not current_host_thread or sys.platform not in {"darwin", "win32"}:
+    if sys.platform != "darwin" or not current_host_thread:
         raise ExportError("此面板无法直接打开本机 Codex 会话。")
-    link = f"codex://threads/{thread_id}"
-    if sys.platform == "win32":
-        try:
-            os.startfile(link)
-        except (OSError, NotImplementedError) as error:
-            raise ExportError("Windows 未能打开会话链接，请确认 Codex 已关联 codex:// 协议。") from error
-        return {"threadId": thread_id, "accepted": True}
     # 两个桌面版本可能同时注册 codex://，优先交给自带当前 CLI 的应用。
     bundle = next((parent for parent in Path(executable).resolve().parents
                    if parent.name in {"ChatGPT.app", "Codex.app"} and parent.is_dir()), None)
     command = ["/usr/bin/open"]
     if bundle is not None:
         command.extend(["-a", str(bundle)])
-    command.append(link)
+    command.append(f"codex://threads/{thread_id}")
     try:
         subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=6, check=True)
     except (subprocess.SubprocessError, OSError) as error:
@@ -540,7 +568,7 @@ def load_map(executable, thread_id, with_parents, cursor):
         mark_forkable(thread, fork_supported)
     data = {"title": "Yap", "demo": False, "threads": threads}
     cwd = metadata.get("cwd")
-    if workspace_identity(cwd):
+    if isinstance(cwd, str) and os.path.isabs(cwd):
         data["workspaceKey"] = workspace_key(cwd)
     return data
 
@@ -577,9 +605,11 @@ def thread_summary(entry, parent_id, archived):
     }
 
 
-def list_workspace_threads(executable, thread_id, archived, cursor, *, descendants_only=False):
-    with AppServer(executable) as server:
-        server.initialize()
+def list_workspace_threads(executable, thread_id, archived, cursor, *, descendants_only=False, server=None):
+    with ExitStack() as stack:
+        if server is None:
+            server = stack.enter_context(AppServer(executable))
+            server.initialize()
         root = read_thread_metadata(server, thread_id)
         cwd = workspace_directory(root)
         params = {
@@ -595,10 +625,12 @@ def list_workspace_threads(executable, thread_id, archived, cursor, *, descendan
             params["cursor"] = cursor
         entries, next_cursor = list_thread_entries(server, params, all_pages=descendants_only)
 
+        # 汇合在 Codex 中是独立会话。仅在地图的可达分支树中补上来源，不改原生父子关系。
+        links = saved_merge_links(workspace_key(cwd)) if descendants_only else {}
         threads = []
         for entry in entries:
             # 旧服务可能忽略请求里的 cwd 过滤，返回界面前始终核对工作目录。
-            if not isinstance(entry, dict) or not same_workspace(entry, cwd) or not isinstance(entry.get("id"), str):
+            if not isinstance(entry, dict) or entry.get("cwd") != cwd or not isinstance(entry.get("id"), str):
                 continue
             entry_id = entry["id"]
             parent_id = entry.get("forkedFromId")
@@ -610,7 +642,10 @@ def list_workspace_threads(executable, thread_id, archived, cursor, *, descendan
                     # 查询期间会话可能被归档或删除，继续收集其他分支。
                     continue
                 parent_id = metadata.get("forkedFromId")
-            threads.append(thread_summary(entry, parent_id, archived))
+            summary = thread_summary(entry, parent_id, archived)
+            if not parent_id and entry_id != thread_id and entry_id in links:
+                summary["parentId"], summary["mergeSources"] = links[entry_id]
+            threads.append(summary)
         if descendants_only:
             children = {}
             for thread in threads:
@@ -633,7 +668,7 @@ def list_workspace_threads(executable, thread_id, archived, cursor, *, descendan
                         attached = []
                         attached_listing = False
                     for entry in attached:
-                        if (not isinstance(entry, dict) or not same_workspace(entry, cwd)
+                        if (not isinstance(entry, dict) or entry.get("cwd") != cwd
                                 or entry.get("attachedToThreadId") != parent_id
                                 or not isinstance(entry.get("id"), str) or entry["id"] in seen):
                             continue
@@ -668,11 +703,10 @@ def list_recent_workspaces(executable):
         if not isinstance(thread, dict):
             continue
         cwd, thread_id = thread.get("cwd"), thread.get("id")
-        identity = workspace_identity(cwd)
-        if not identity or not isinstance(thread_id, str) or identity in workspaces:
+        if not isinstance(cwd, str) or not os.path.isabs(cwd) or not isinstance(thread_id, str) or cwd in workspaces:
             continue
-        workspaces[identity] = {"name": Path(cwd).name or cwd, "path": cwd,
-                                "threadId": thread_id, "workspaceKey": workspace_key(cwd)}
+        workspaces[cwd] = {"name": Path(cwd).name or cwd, "path": cwd,
+                           "threadId": thread_id, "workspaceKey": workspace_key(cwd)}
         if len(workspaces) == 30:
             break
     return {"workspaces": list(workspaces.values())}
@@ -693,8 +727,7 @@ TOOL_LABELS = {
 TOOL_STATUSES = {"completed", "failed", "declined", "interrupted", "inProgress", "pending", "cancelled", "canceled"}
 SENSITIVE_COMMAND = re.compile(
     r"(?i)(?:\bprintenv\b|(?:^|[\s;/])env(?:\s|$)|\bauth\s+token\b|\bsecurity\b.{0,50}\bpassword\b|"
-    r"\benv:|(?:^|[\s&|;])set(?:\s|$)|\bget-secret-value\b|"
-    r"""(?:^|[\s/\\"'])(?:\.env(?:\b|\.)|\.ssh[/\\]|\.aws[/\\]credentials\b|auth\.json\b))"""
+    r"\bget-secret-value\b|(?:^|[\s/])(?:\.env(?:\b|\.)|\.ssh/|\.aws/credentials\b|auth\.json\b))"
 )
 SENSITIVE_OUTPUT_LINE = re.compile(
     r"(?i)^.*(?:\b|_)(?:authorization|cookie|password|passwd|secret|token|api[_ -]?key|private[_ -]?key)\b\s*[\"']?\s*[:=].*$",
@@ -706,6 +739,14 @@ SENSITIVE_VALUE = re.compile(
     r"(?i:\b(?:bearer|basic)\s+[\w.+/=-]{8,})|[A-Za-z0-9+/=_-]{100,}"
 )
 ESCAPE_SEQUENCE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
+PRIVATE_INPUT = re.compile(
+    r"(?i)authorization|cookie|password|passwd|secret|token|api[_ -]?key|private[_ -]?key|credential|"
+    r"\.ssh[/\\]|\.aws[/\\]|\.env\b|auth\.json|\.netrc\b|\.npmrc\b|\.pem\b|\.p12\b|://[^/\s]+:[^/\s]+@"
+)
+PRIVATE_FILE = re.compile(
+    r"(?i)(?:^|[/\\])(?:\.aws|\.netrc|\.npmrc|\.pgpass|\.git-credentials|id_rsa|id_ed25519)(?:[/\\]|$)|"
+    r"\.(?:pem|p12|pfx|key)$|://"
+)
 
 
 def scoped_item_page(server, thread_id, turn_id, *, cursor=None, descending=False, defer_output=False):
@@ -753,18 +794,27 @@ def read_detail_items(server, thread_id, turn_id, *, defer_output=False):
     return items, True
 
 
-def find_turn(server, thread_id, turn_id, *, items_view="notLoaded"):
+def find_turns(server, thread_id, turn_ids, *, items_view="notLoaded"):
+    # 多选时同一会话的每个分页只读取一次。
+    found = {}
     cursor = None
     seen_cursors = set()
     while True:
         limit = 100 if items_view == "notLoaded" else READ_LIMIT
         page, cursor = read_turn_page(server, thread_id, limit, cursor=cursor, items_view=items_view)
         for position, turn in enumerate(page, start=1):
-            if turn.get("id") == turn_id:
-                return position, turn
+            turn_id = turn.get("id")
+            if isinstance(turn_id, str) and turn_id in turn_ids:
+                found[turn_id] = (position, turn)
+                if len(found) == len(turn_ids):
+                    return found
         if cursor is None or cursor in seen_cursors:
             raise ExportError("Codex 找不到所选轮次，请刷新对话。")
         seen_cursors.add(cursor)
+
+
+def find_turn(server, thread_id, turn_id, *, items_view="notLoaded"):
+    return find_turns(server, thread_id, {turn_id}, items_view=items_view)[turn_id]
 
 
 def visible_output(item):
@@ -807,7 +857,65 @@ def terminal_command(item):
     return command if isinstance(command, str) else ""
 
 
-def safe_tool_record(item, ordinal, preview_limit):
+def public_path(value):
+    # 逐段检查，避免完整项目路径过长时被误认成一串密钥。
+    return (bool(value) and not re.search(r"[\x00-\x1f\x7f]", value)
+            and not PRIVATE_ARTIFACT_PATH.search(value) and not PRIVATE_FILE.search(value)
+            and all(safe_detail_text(part) == part.strip() for part in re.split(r"[/\\]", value)))
+
+
+def repeat_key(item, cwd):
+    # 仅比较输入相同的公开操作。名称相同而参数不同的工具不能跳过。
+    kind = item["type"]
+    if kind == "commandExecution":
+        command = terminal_command(item)
+        if not command or SENSITIVE_COMMAND.search(command):
+            return None
+        parts = [kind, item.get("cwd") or cwd, item["command"]]
+    elif kind in ("mcpToolCall", "dynamicToolCall"):
+        if not item.get("tool") or item.get("arguments") is None:
+            return None
+        parts = [kind, item.get("server"), item.get("namespace"), item.get("pluginId"),
+                 item["tool"], item["arguments"]]
+    elif kind == "webSearch" and item.get("query"):
+        parts = [kind, item["query"]]
+    else:
+        return None
+    raw = json.dumps(parts, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    if len(raw) > 16000 or PRIVATE_INPUT.search(raw) or SENSITIVE_COMMAND.search(raw) or safe_detail_text(raw) != raw:
+        return None
+    return sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+
+def public_tool_paths(item, cwd):
+    reads, changes = [], []
+    if item.get("status") != "completed":
+        return reads, changes
+    if item["type"] == "commandExecution":
+        command = terminal_command(item)
+        if item.get("exitCode") not in (0, None) or SENSITIVE_COMMAND.search(command) or PRIVATE_INPUT.search(command):
+            return reads, changes
+        actions = item.get("commandActions")
+        for action in actions if isinstance(actions, list) else ():
+            if isinstance(action, dict) and action.get("type") == "read":
+                path = artifact_path(action.get("path"), item.get("cwd") or cwd)
+                if public_path(path):
+                    reads.append(path)
+    elif item["type"] == "fileChange":
+        entries = item.get("changes")
+        for change in entries if isinstance(entries, list) else ():
+            if not isinstance(change, dict):
+                continue
+            action = change.get("kind")
+            move = (action.get("movePath") or action.get("move_path")) if isinstance(action, dict) else None
+            source = artifact_path(change.get("path"), cwd)
+            path = artifact_path(move, cwd) if move else source
+            if public_path(source) and public_path(path):
+                changes.append(path)
+    return reads, changes
+
+
+def safe_tool_record(item, ordinal, preview_limit, cwd=None):
     item_type = item["type"]
     label = TOOL_LABELS[item_type]
     names = (item.get("server") or item.get("namespace"), item.get("tool"))
@@ -816,7 +924,7 @@ def safe_tool_record(item, ordinal, preview_limit):
         label += " · " + " / ".join(public_names)
     if item_type == "commandExecution":
         command = terminal_command(item)
-        if command and not SENSITIVE_COMMAND.search(command):
+        if command and not SENSITIVE_COMMAND.search(command) and not PRIVATE_INPUT.search(command):
             title = " ".join(safe_detail_text(command).split())
             if title:
                 label += " · " + (title[:95] + "…" if len(title) > 96 else title)
@@ -838,6 +946,11 @@ def safe_tool_record(item, ordinal, preview_limit):
         "completedAtMs": completed,
         "durationMs": duration if type(duration) is int and duration >= 0 else None,
     }
+    record["readPaths"], record["changedPaths"] = public_tool_paths(item, cwd)
+    if item_type == "commandExecution" and type(item.get("exitCode")) is int:
+        record["exitCode"] = item["exitCode"]
+    if key := repeat_key(item, cwd):
+        record["repeatKey"] = key
     if preview_limit:
         preview = output_preview(item, min(TOOL_PREVIEW_LIMIT, preview_limit))
         if preview:
@@ -871,7 +984,7 @@ def read_turn_detail(executable, thread_id, turn_id, *, include_tools=True):
     if not include_tools:
         node["tools"] = []
         return {"threadId": thread_id, "turn": node}
-    tool_items = [item for item in items if item.get("type") in TOOL_ITEMS]
+    tool_items = [item for item in items if item.get("type") in TOOL_ITEMS and is_public_message(item)]
     if len(tool_items) > DETAIL_TOOL_LIMIT:
         first = DETAIL_TOOL_LIMIT // 2
         tool_items = tool_items[:first] + tool_items[-(DETAIL_TOOL_LIMIT - first):]
@@ -879,7 +992,7 @@ def read_turn_detail(executable, thread_id, turn_id, *, include_tools=True):
     records = []
     preview_budget = TURN_PREVIEW_LIMIT
     for index, item in enumerate(tool_items, start=1):
-        record = safe_tool_record(item, index, preview_budget)
+        record = safe_tool_record(item, index, preview_budget, metadata.get("cwd"))
         preview_budget -= len(record.get("output", ""))
         records.append(record)
     node["tools"] = records
@@ -903,6 +1016,14 @@ def read_tool_page(executable, thread_id, turn_id, cursor):
             end = start + 50
             items = all_items[start:end]
             next_cursor = f"legacy:{end}" if end < len(all_items) else None
+        # 文件变更可能只给出相对路径，使用会话的工作目录，避免误归到插件目录。
+        cwd = None
+        if any(isinstance(item, dict) and (item.get("type") == "fileChange" or
+               (item.get("type") == "commandExecution" and not item.get("cwd"))) for item in items):
+            try:
+                cwd = read_thread_metadata(server, thread_id).get("cwd")
+            except ExportError:
+                pass  # 部分历史会话没有可读取的元信息，仍展示有记录的公开过程。
     if next_cursor is not None and (next_cursor == cursor or not items):
         raise ExportError("Codex 没有返回有效的工具续页。")
     records = []
@@ -910,9 +1031,9 @@ def read_tool_page(executable, thread_id, turn_id, cursor):
     for index, item in enumerate(items, start=1):
         if not isinstance(item, dict):
             continue
-        if item.get("type") in TOOL_ITEMS:
+        if item.get("type") in TOOL_ITEMS and is_public_message(item):
             events.append({"kind": "tool", "toolIndex": len(records)})
-            records.append(safe_tool_record(item, index, 0))
+            records.append(safe_tool_record(item, index, 0, cwd))
         elif note := public_note(item):
             kind, message = note
             text = safe_detail_text(message)
@@ -1016,12 +1137,12 @@ def tool_detail_text(item):
             move = (action.get("movePath") or action.get("move_path")) if isinstance(action, dict) else None
             action = action.get("type") if isinstance(action, dict) else action
             label = "移动" if isinstance(move, str) and move else labels.get(action, "变更")
-            if PRIVATE_ARTIFACT_PATH.search(path) or (isinstance(move, str) and PRIVATE_ARTIFACT_PATH.search(move)):
+            if not public_path(path) or (isinstance(move, str) and move and not public_path(move)):
                 add(label, "[已隐藏敏感文件的路径和差异]")
                 continue
             description = path + (" → " + move if isinstance(move, str) and move else "")
-            diff = change.get("diff")
-            add(label, description + ("\n\n" + diff if isinstance(diff, str) and diff else "\nCodex 未保存此文件的差异。"))
+            diff = safe_detail_text(change.get("diff"))
+            sections.append(label + "\n" + description + ("\n\n" + diff if diff else "\nCodex 未保存此文件的差异。"))
     elif kind == "webSearch":
         add("查询", item.get("query"))
     return "\n\n".join(sections)
@@ -1031,7 +1152,7 @@ def read_tool_detail(executable, thread_id, turn_id, item_id, offset):
     with AppServer(executable) as server:
         server.initialize()
         item = find_tool_item(server, thread_id, turn_id, item_id)
-    if item.get("type") in TOOL_ITEMS:
+    if item.get("type") in TOOL_ITEMS and is_public_message(item):
         full_text = tool_detail_text(item)
     elif note := public_note(item):
         full_text = safe_detail_text(note[1])
@@ -1100,8 +1221,7 @@ def verify_local_archive_store(server, host_thread_id, *, approval_events=False)
     try:
         init = server.initialize(approval_events=approval_events)
         home = init.get("codexHome")
-        # Windows 可用不同盘符大小写或扩展路径表示同一目录，写入前核对实际目录。
-        if not workspace_identity(home) or not Path(home).samefile(package.parents[4]):
+        if not isinstance(home, str) or not os.path.isabs(home) or Path(home).resolve() != package.parents[4]:
             raise NativeArchiveRequired("当前 CLI 和桌面插件不在同一个 Codex 数据目录。请使用 Codex 会话列表操作。")
         if not supports_locked_archive(init):
             raise NativeArchiveRequired("当前 CLI 版本的本地归档写锁未确认。请使用 Codex 会话列表操作。")
@@ -1123,7 +1243,7 @@ def indexed_archived_thread(server, thread_id, cwd, archived):
         raise ExportError("Codex 没有返回可确认的归档状态。")
     if not rows:
         return None
-    if len(rows) != 1 or not isinstance(rows[0], dict) or rows[0].get("id") != thread_id or not same_workspace(rows[0], cwd):
+    if len(rows) != 1 or not isinstance(rows[0], dict) or rows[0].get("id") != thread_id or rows[0].get("cwd") != cwd:
         raise ExportError("Codex 没有返回这个工作区中的目标会话。")
     return rows[0]
 
@@ -1150,7 +1270,7 @@ def set_archived(executable, thread_id, workspace_thread_id, archived, host_thre
         else:
             source = read_thread_metadata(live, workspace_thread_id)
             target = source if workspace_thread_id == thread_id else read_thread_metadata(live, thread_id)
-            if not same_workspace(target, workspace_directory(source)):
+            if workspace_directory(source) != workspace_directory(target):
                 raise ExportError("这条对话不在所选工作区内。")
             require_inactive(target)
             change_archive_state(live, thread_id, archived)
@@ -1227,10 +1347,25 @@ def is_node_key(value):
         return False
 
 
+def valid_stages(stages):
+    if not isinstance(stages, list) or len(stages) > STAGE_LIMIT:
+        raise ExportError(f"会话阶段列表无效或超过 {STAGE_LIMIT} 条。")
+    for stage in stages:
+        if (not isinstance(stage, dict) or stage.keys() != STAGE_SCHEMA["properties"].keys()
+                or not is_id_pair([stage["threadId"], stage["firstId"]])
+                or not is_id_pair([stage["threadId"], stage["lastId"]])
+                or not isinstance(stage["name"], str) or not stage["name"].strip()
+                or len(stage["name"]) > STAGE_NAME_LIMIT or not isinstance(stage["folded"], bool)):
+            raise ExportError("会话阶段的起止轮次、名称或折叠状态无效。")
+    return stages
+
+
 def valid_workspace_layout(data):
-    if not isinstance(data, dict) or set(data) != {"positions", "collapsed", "anchors"}:
+    if not isinstance(data, dict) or set(data) - {"stages"} != set(WORKSPACE_LAYOUT_FIELDS):
         raise ExportError("工作区布局格式无效。")
-    positions, collapsed, anchors = (data[key] for key in ("positions", "collapsed", "anchors"))
+    if "stages" in data:
+        valid_stages(data["stages"])
+    positions, collapsed, anchors = (data[key] for key in WORKSPACE_LAYOUT_FIELDS)
     for records in (positions, collapsed, anchors):
         if not isinstance(records, list) or len(records) > WORKSPACE_LAYOUT_LIMIT:
             raise ExportError("工作区布局超出可保存的范围。")
@@ -1253,8 +1388,9 @@ def read_preference_file(path, validate, limit):
         return None
     try:
         with path.open(encoding="utf-8") as file:
-            return validate(json.loads(file.read(limit)))
-    except (FileNotFoundError, ExportError, ValueError):
+            raw = file.read(limit + 1)
+            return validate(json.loads(raw)) if len(raw) <= limit else None
+    except (FileNotFoundError, ExportError, ValueError, RecursionError):
         return None
 
 
@@ -1265,17 +1401,7 @@ def write_preference_file(path, data):
         try:
             json.dump(data, file, separators=(",", ":"))
             file.close()
-            # Windows 上另一个页签短暂读取回执时，替换可能遇到共享冲突。
-            retries = iter((0.02, 0.05, 0.1, 0.2))
-            while True:
-                try:
-                    os.replace(temporary, path)
-                    break
-                except PermissionError as error:
-                    delay = next(retries, None)
-                    if os.name != "nt" or getattr(error, "winerror", None) not in (5, 32, 33) or delay is None:
-                        raise
-                    sleep(delay)
+            os.replace(temporary, path)
         finally:
             temporary.unlink(missing_ok=True)
 
@@ -1308,10 +1434,18 @@ def layout_preferences(arguments):
             result[key] = stored
     if workspace_key is not None:
         path = data_root / f"workspace-{workspace_key}-v1.json"
+        # 旧版只接受原来的三个布局字段。阶段单独存放，旧页签保存位置时也不会清除它们。
+        stage_path = data_root / f"stages-{workspace_key}-v1.json"
         if workspace is not None:
-            write_preference_file(path, workspace)
+            write_preference_file(path, {key: workspace[key] for key in WORKSPACE_LAYOUT_FIELDS})
+            if "stages" in workspace:
+                write_preference_file(stage_path, workspace["stages"])
         else:
             workspace = read_preference_file(path, valid_workspace_layout, 1650000)
+        if workspace is None or "stages" not in workspace:
+            stages = read_preference_file(stage_path, valid_stages, 300000)
+            if stages is not None:
+                workspace = {**(workspace or {key: [] for key in WORKSPACE_LAYOUT_FIELDS}), "stages": stages}
         if workspace is not None:
             result["workspace"] = workspace
     return result
@@ -1398,6 +1532,61 @@ def read_branch_job(path, *, owner=None):
     return record
 
 
+def checked_merge_sources(value):
+    if not isinstance(value, list) or not 1 <= len(value) <= MERGE_SOURCE_LIMIT:
+        raise ExportError(f"请选择 1 至 {MERGE_SOURCE_LIMIT} 张已完成的卡片。")
+    sources = []
+    seen = set()
+    for item in value:
+        if (not isinstance(item, dict) or set(item) != {"threadId", "turnId"}
+                or not is_id_pair([item["threadId"], item["turnId"]])):
+            raise ExportError("汇合来源格式无效，请重新选择卡片。")
+        pair = normalize_local_thread(item["threadId"]), item["turnId"]
+        if pair in seen:
+            raise ExportError("同一张卡片只能加入一次。")
+        seen.add(pair)
+        sources.append({"threadId": pair[0], "turnId": pair[1]})
+    return sources
+
+
+def saved_merge_links(workspace):
+    # 来源随创建记录原子写入，不依赖只覆盖最近 24 小时的运行状态查询。
+    try:
+        paths = list(branch_job_path("merges").parent.glob("*.json"))
+    except (ExportError, OSError):
+        return {}
+    links = {}
+    for path in paths:
+        try:
+            record = read_branch_job(path)
+            if (not record or record.get("mode") != "merge" or not record.get("confirmed")
+                    or record.get("workspaceKey") != workspace):
+                continue
+            child_id = normalize_local_thread(record.get("threadId"))
+            parent_id = normalize_local_thread(record.get("sourceThreadId"))
+            if child_id != parent_id:
+                links[child_id] = parent_id, checked_merge_sources(record.get("mergeSources"))
+        except (ExportError, OSError):
+            continue
+    return links
+
+
+def require_merge_sources(executable, server, root_id, cwd, sources):
+    grouped = {}
+    for source in sources:
+        grouped.setdefault(source["threadId"], set()).add(source["turnId"])
+    branches = grouped.keys() - {root_id}
+    if branches:
+        tree = list_workspace_threads(executable, root_id, False, None, descendants_only=True, server=server)
+        visible = {thread["id"] for thread in tree["threads"]}
+        if tree["workspaceKey"] != workspace_key(cwd) or not branches.issubset(visible):
+            raise ExportError("有来源会话不在当前地图中，请刷新后重新选择卡片。")
+    for thread_id, turn_ids in grouped.items():
+        turns = find_turns(server, thread_id, turn_ids)
+        if any(turn.get("status") != "completed" for _, turn in turns.values()):
+            raise ExportError("有来源轮次已变化或尚未完成，请刷新后重新选择卡片。")
+
+
 def claim_branch_job(path, record):
     path.parent.mkdir(mode=0o700, exist_ok=True)
     if path.parent.is_symlink() or not path.parent.is_dir():
@@ -1410,11 +1599,7 @@ def claim_branch_job(path, record):
             json.dump(record, file, separators=(",", ":"))
             file.close()
             # 同一点击 ID 只能由一个插件实例创建记录，进程重启后也不会重复分叉。
-            if os.name == "nt":
-                # Windows 的 rename 不覆盖已有文件，不要求所在盘支持硬链接。
-                os.rename(staged, path)
-            else:
-                os.link(staged, path)
+            os.link(staged, path)
         except FileExistsError:
             return False
         finally:
@@ -1562,15 +1747,7 @@ class OwnedCanvasTurn:
         item = params.get("item")
         if not isinstance(item, dict) or item.get("type") != "agentMessage" or not isinstance(item.get("id"), str):
             return
-        moderation = item.get("moderation")
-        moderation = moderation if isinstance(moderation, dict) else {}
-        display = moderation.get("display")
-        display_mode = display.get("mode") if isinstance(display, dict) else None
-        allowed = (
-            item.get("phase") in {None, "partial_answer", "final_answer"}
-            and display_mode not in {"hide", "block"}
-            and (not moderation.get("moderated") or display_mode == "show")
-        )
+        allowed = item.get("phase") in (None, "partial_answer", "final_answer") and is_public_message(item)
         if not allowed:
             if item["id"] == self.preview_item_id:
                 self.preview_item_id = None
@@ -1770,7 +1947,7 @@ def fork_and_send(executable, thread_id, turn_id, prompt, request_id, host_threa
 
         try:
             current = read_thread_metadata(server, child_id)
-            if not same_workspace(current, cwd) or current.get("canAcceptDirectInput") is False:
+            if workspace_directory(current) != cwd or current.get("canAcceptDirectInput") is False:
                 raise ExportError("新分支的工作区或输入权限需要核对。")
         except (ExportError, OSError):
             update_branch_job(path, record, status="draft", delivery="draft",
@@ -1839,7 +2016,7 @@ def continue_conversation(executable, thread_id, prompt, request_id, host_thread
         try:
             # 使用会话原有模型和工作区设置，跨进程写入权由 Codex 协调。
             resumed = server.request("thread/resume", {"threadId": thread_id, "excludeTurns": True}).get("thread")
-            if not isinstance(resumed, dict) or resumed.get("id") != thread_id or not same_workspace(resumed, cwd):
+            if not isinstance(resumed, dict) or resumed.get("id") != thread_id or workspace_directory(resumed) != cwd:
                 raise ExportError("Codex 未确认恢复的是目标会话。")
         except RpcError as error:
             if re.search(r"(?i)writer|write.?lock|another (?:process|runtime)|already owned|currently open|being written", str(error)):
@@ -1858,21 +2035,28 @@ def continue_conversation(executable, thread_id, prompt, request_id, host_thread
         return continue_result(record)
 
 
-def start_conversation(executable, prompt, request_id, host_thread_id, workspace_thread_id):
+def start_conversation(executable, prompt, request_id, host_thread_id, workspace_thread_id, *, merge_sources=None):
     if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > PROMPT_LIMIT:
         raise ExportError(f"请输入 1 到 {PROMPT_LIMIT} 个字符的消息。")
     path = branch_job_path(request_id)
-    intent = json.dumps(["start", workspace_thread_id, prompt], ensure_ascii=False)
+    payload = (["merge", workspace_thread_id, prompt, merge_sources] if merge_sources
+               else ["start", workspace_thread_id, prompt])
+    intent = json.dumps(payload, ensure_ascii=False)
     fingerprint = sha256(intent.encode("utf-8")).hexdigest()
+
+    def result_for(record):
+        thread = {"id": record["threadId"], "title": "新会话", "parentId": None,
+                  "olderOmitted": False, "turns": []}
+        if merge_sources:
+            thread.update(title="汇合会话", parentId=workspace_thread_id, mergeSources=merge_sources)
+        return branch_result(record, thread)
 
     def replay(record):
         if record is None or record.get("fingerprint") != fingerprint:
             raise ExportError("无法核实先前的新建请求。请先查看 Codex 会话列表。")
         if not record.get("confirmed"):
             raise ExportError(record.get("message", "新建操作仍待确认，请先查看 Codex 会话列表。"))
-        thread = {"id": record["threadId"], "title": "新会话", "parentId": None,
-                  "olderOmitted": False, "turns": []}
-        return branch_result(record, thread)
+        return result_for(record)
 
     existing = read_branch_job(path, owner=host_thread_id)
     if existing is not None:
@@ -1886,10 +2070,14 @@ def start_conversation(executable, prompt, request_id, host_thread_id, workspace
             cwd = workspace_directory(scope)
         except (ExportError, OSError) as error:
             raise ExportError("无法核实新会话所在的本地工作区。请在 Codex 中打开对应工作区。") from error
+        if merge_sources:
+            require_merge_sources(executable, server, workspace_thread_id, cwd, merge_sources)
         if not acquire_canvas_slot(path, stack):
             raise ExportError("地图正在处理其他消息。请在完成后重试本次新建。")
         record = {"requestId": request_id, "fingerprint": fingerprint, "status": "starting", "mode": "new",
                   "hostThreadId": host_thread_id, "workspaceKey": workspace_key(cwd)}
+        if merge_sources:
+            record.update(mode="merge", sourceThreadId=workspace_thread_id, mergeSources=merge_sources)
         if not claim_branch_job(path, record):
             return replay(read_branch_job(path, owner=host_thread_id))
         try:
@@ -1901,7 +2089,8 @@ def start_conversation(executable, prompt, request_id, host_thread_id, workspace
             if not isinstance(metadata, dict) or metadata.get("ephemeral") is not False or metadata.get("forkedFromId"):
                 raise ExportError("Codex 未返回独立的本地会话。")
             thread_id = normalize_local_thread(metadata.get("id"))
-            if (thread_id in {host_thread_id, workspace_thread_id} or not same_workspace(metadata, cwd)
+            if (thread_id in {host_thread_id, workspace_thread_id} or workspace_directory(metadata) != cwd
+                    or any(thread_id == item["threadId"] for item in merge_sources or ())
                     or "projectId" in params and metadata.get("projectId") != project_id):
                 raise ExportError("Codex 未核实新会话所在的工作区。")
             update_branch_job(path, record, threadId=thread_id, confirmed=True)
@@ -1909,10 +2098,8 @@ def start_conversation(executable, prompt, request_id, host_thread_id, workspace
             message = "新会话的创建结果待确认。请先在 Codex 中检查会话列表。"
             update_branch_job(path, record, status="uncertain", message=message)
             raise ExportError(message) from error
-        thread = {"id": thread_id, "title": "新会话", "parentId": None,
-                  "olderOmitted": False, "turns": []}
         start_owned_turn(stack, server, thread_id, prompt, request_id, path, record)
-        return branch_result(record, thread)
+        return result_for(record)
 
 
 def normalize_branch_request(value):
@@ -1934,10 +2121,9 @@ def submit_to_message_worker(executable, name, arguments, host_thread_id):
         worker_script = worker_script.parents[2] / "local" / "server" / "main.py"
     if not worker_script.is_file():
         raise ExportError("地图更新后，旧页签的后台进程已失效。请复制草稿，再重新打开地图。")
-    command = [sys.executable, "-X", "utf8", "-B", str(worker_script), "--codex", executable, "--message-worker"]
+    command = [sys.executable, "-B", str(worker_script), "--codex", executable, "--message-worker"]
     if os.name == "nt":
-        detached = {"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
-                    "stderr": subprocess.DEVNULL}
+        detached = {"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}
     else:
         detached = {"start_new_session": True}
     try:
@@ -2045,7 +2231,9 @@ def call_tool(executable, params, *, in_message_worker=False):
         elif name == "conversation_map_start":
             workspace_thread_id = normalize_local_thread(arguments["workspaceThreadId"])
             request_id = normalize_branch_request(arguments["requestId"])
-            data = start_conversation(executable, arguments["prompt"], request_id, host_thread(params), workspace_thread_id)
+            sources = checked_merge_sources(arguments["mergeSources"]) if "mergeSources" in arguments else None
+            data = start_conversation(executable, arguments["prompt"], request_id, host_thread(params),
+                                      workspace_thread_id, merge_sources=sources)
             message = data.get("message", "已创建会话。")
         elif name == "conversation_map_list":
             thread_id = normalize_local_thread(arguments["threadId"])
@@ -2108,6 +2296,9 @@ def call_tool(executable, params, *, in_message_worker=False):
             data = continue_conversation(executable, thread_id, arguments["prompt"], request_id,
                                          host_thread(params), workspace_thread_id)
             message = data.get("message", "已提交追问。")
+        elif name == "conversation_map_studio":
+            data = studio_records(arguments)
+            message = "已保存本地工作台记录。" if "data" in arguments else "已读取本地工作台记录。"
         else:
             data = layout_preferences(arguments)
             changed = any(key in arguments for key in ("value", "options", "workspace"))
@@ -2146,10 +2337,11 @@ def dispatch(executable, method, params, resource_html):
     if method == "resources/templates/list":
         return {"resourceTemplates": []}
     if method == "resources/read":
-        if params.get("uri") != RESOURCE_URI:
+        uri = params.get("uri")
+        if uri not in (RESOURCE_URI, LEGACY_RESOURCE_URI):
             raise ProtocolError(-32002, "找不到请求的地图界面。")
         return {"contents": [{
-            "uri": RESOURCE_URI,
+            "uri": uri,
             "mimeType": MIME_TYPE,
             "text": resource_html,
             "_meta": {"ui": {"prefersBorder": False, "csp": {"connectDomains": [], "resourceDomains": []}}},
@@ -2162,7 +2354,7 @@ def respond(executable, line, resource_html):
     try:
         try:
             request = json.loads(line)
-        except (UnicodeError, ValueError) as error:
+        except (UnicodeError, ValueError, RecursionError) as error:
             raise ProtocolError(-32700, "无法解析 MCP 请求。") from error
         if not isinstance(request, dict) or request.get("jsonrpc") != "2.0" or not isinstance(request.get("method"), str):
             raise ProtocolError(-32600, "MCP 请求格式无效。")
@@ -2191,6 +2383,10 @@ def main():
         return
     # 插件更新可能清理旧版本目录。服务启动时保留同版本的界面供当前页签使用。
     resource_html = TEMPLATE.read_text(encoding="utf-8")
+    for suffix in ("css", "js"):
+        modules = (TEMPLATE.with_name(f"{name}.{suffix}") for name in ("studio", "learning", "trust"))
+        contents = "\n".join(module.read_text(encoding="utf-8") for module in modules)
+        resource_html = resource_html.replace(f"/* YAP_STUDIO_{suffix.upper()} */", contents, 1)
     for line in sys.stdin.buffer:
         response = respond(executable, line, resource_html)
         if response is not None:

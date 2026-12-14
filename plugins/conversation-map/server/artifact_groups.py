@@ -2,7 +2,6 @@
 
 from hashlib import sha256
 import json
-import os
 from pathlib import Path
 import re
 import subprocess
@@ -12,17 +11,13 @@ from urllib.parse import urlsplit
 def git_value(directory, *arguments):
     try:
         result = subprocess.run(["git", "-C", str(directory), *arguments], capture_output=True,
-                                text=True, encoding="utf-8", errors="replace", timeout=2,
-                                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+                                text=True, encoding="utf-8", errors="replace", timeout=2)
         return result.stdout.strip() if result.returncode == 0 else ""
     except (OSError, subprocess.TimeoutExpired):
         return ""
 
 
 def remote_identity(remote):
-    # 本地盘符不是 SSH 主机名。
-    if os.name == "nt" and re.match(r"^[A-Za-z]:[\\/]", remote):
-        return None
     if "://" in remote:
         try:
             url = urlsplit(remote)
@@ -48,7 +43,7 @@ def application_name(directory):
         if manifest.is_file():
             if manifest.stat().st_size <= 262144:
                 try:
-                    data = json.loads(manifest.read_text(encoding="utf-8-sig"))
+                    data = json.loads(manifest.read_text(encoding="utf-8"))
                     name = data.get("name") if isinstance(data, dict) else None
                     if isinstance(name, str) and re.fullmatch(r"[@\w./-]{1,160}", name):
                         return name
@@ -62,28 +57,13 @@ def application_name(directory):
     return None
 
 
-def resolve_local(path):
-    # 在触碰文件系统之前排除 UNC、设备路径和缺少盘符的路径。
-    if os.name == "nt" and (not path.is_absolute() or not re.fullmatch(r"[A-Za-z]:", path.drive)):
-        return None
-    try:
-        resolved = path.resolve()
-    except (OSError, RuntimeError, ValueError):
-        return None
-    if os.name == "nt" and resolved.drive.startswith("\\"):
-        return None
-    return resolved
-
-
 def group_paths(paths):
     repositories = {}
     applications = {}
     groups = []
     for target in paths:
-        path = resolve_local(Path(target))
-        if path is None:
-            continue
         try:
+            path = Path(target).resolve()
             start = path if path.is_dir() else path.parent
         except (OSError, RuntimeError):
             continue
@@ -101,8 +81,8 @@ def group_paths(paths):
                     repositories[directory] = None
                 else:
                     remote = remote_identity(git_value(directory, "config", "--local", "--get", "remote.origin.url"))
-                    common_path = resolve_local(directory / common) if not remote else None
-                    identity, name = remote or (os.path.normcase(common_path or directory), directory.name)
+                    common_path = (directory / common).resolve()
+                    identity, name = remote or (str(common_path), directory.name)
                     repositories[directory] = {"key": sha256(identity.encode()).hexdigest(), "name": name}
             repo = repositories[directory]
             if not repo:
@@ -111,11 +91,11 @@ def group_paths(paths):
             if app:
                 app_dir, name = app
                 relative_app = app_dir.relative_to(directory).as_posix()
-                group["application"] = {"key": relative_app.lower() if os.name == "nt" else relative_app, "name": name}
+                group["application"] = {"key": relative_app, "name": name}
             groups.append(group)
             break
         else:
             if app:
                 app_dir, name = app
-                groups.append({"target": target, "application": {"key": os.path.normcase(app_dir), "name": name}})
+                groups.append({"target": target, "application": {"key": str(app_dir), "name": name}})
     return groups

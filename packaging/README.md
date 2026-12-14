@@ -1,4 +1,16 @@
-# Yap 双平台分发
+# Yap 分发
+
+## v1.0.0 · 仅 macOS Beta
+
+在对应发布提交上归档源码和两份使用手册。此版本不使用 Windows 启动配置和安装器。
+
+```sh
+git archive --format=zip -o ../Yap-v1.0.0-macOS-Beta.zip v1.0.0 README.md USER_GUIDE.md USER_GUIDE.html LICENSE .agents/plugins/marketplace.json plugins/conversation-map
+```
+
+## v0.5.24 · 历史双平台分发
+
+以下步骤仅适用于 v0.5.24 标签。
 
 插件源码只维护在 `plugins/conversation-map/`。两个 ZIP 使用同一提交的插件、技能、会话地图、后端和 `.agents/plugins/marketplace.json`。仓库默认的 `mcp.json` 供 macOS 从 GitHub 直接安装，Windows 只替换这一个文件并增加根目录的 `Install-Yap.cmd`。
 
